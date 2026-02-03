@@ -10,20 +10,6 @@ import { Switch } from "@/components/ui/switch";
 import { Label } from "@/components/ui/label";
 import { Play, Pause, Wand2, Music2, RotateCcw, SkipBack, SkipForward } from "lucide-react";
 
-/**
- * AI DJ App (single-file React component)
- * - 2-deck mixer using Web Audio API
- * - Crossfader, per-deck volume, 3-band EQ, filter, reverb-ish delay
- * - "AI DJ" button that:
- *    1) estimates track energy (RMS) + a rough BPM (autocorrelation on downsampled envelope)
- *    2) suggests the next deck + auto-sync playback rates toward a target BPM
- *    3) auto-fades to the recommended deck
- *
- * Notes:
- * - Works best in Chromium browsers.
- * - File inputs are local-only; nothing is uploaded.
- */
-
 type DeckId = "A" | "B";
 
 type TrackInfo = {
@@ -52,6 +38,12 @@ type DeckState = {
 };
 
 const clamp = (n: number, a: number, b: number) => Math.max(a, Math.min(b, n));
+
+// Smoothstep easing: slow start and end, smooth middle — feels more natural than linear.
+function easeInOutSmooth(t: number) {
+  const k = clamp(t, 0, 1);
+  return k * k * (3 - 2 * k);
+}
 
 function formatTime(sec: number) {
   if (!isFinite(sec) || sec < 0) sec = 0;
@@ -1027,11 +1019,11 @@ export default function AIDJApp() {
         const start = ctx.currentTime;
         const step = () => {
           const t = (ctx.currentTime - start) / durationSec;
-          const k = clamp(t, 0, 1);
+          const k = easeInOutSmooth(clamp(t, 0, 1));
           const v = from + (to - from) * k;
           setCrossfader(v);
 
-          // Filter sweeps
+          // Filter sweeps (same easing for cohesive feel)
           if (outNodes) outNodes.filter.frequency.value = 12000 - (12000 - 900) * k;
           if (inNodes) inNodes.filter.frequency.value = 550 + (12000 - 550) * k;
 
