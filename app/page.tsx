@@ -1,5 +1,5 @@
 "use client";
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState, useCallback } from "react";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Slider } from "@/components/ui/slider";
@@ -9,6 +9,8 @@ import { Tabs, TabsList, TabsTrigger, TabsContent } from "@/components/ui/tabs";
 import { Switch } from "@/components/ui/switch";
 import { Label } from "@/components/ui/label";
 import { Play, Pause, Wand2, Music2, RotateCcw, SkipBack, SkipForward } from "lucide-react";
+import { PlaylistQueue, PlaylistQueueRef } from "@/components/playlist-queue";
+import { QueuedTrack, generateEmbedding, isModelLoaded, findBestNextTrack } from "@/lib/audio-embeddings";
 
 type DeckId = "A" | "B";
 
@@ -616,6 +618,18 @@ export default function AIDJApp() {
   const offsetRefA = useRef<number>(0);
   const offsetRefB = useRef<number>(0);
 
+  // Track embeddings for AI song selection
+  const [deckAEmbedding, setDeckAEmbedding] = useState<Float32Array | undefined>();
+  const [deckBEmbedding, setDeckBEmbedding] = useState<Float32Array | undefined>();
+  const [aiRecommendedTrack, setAiRecommendedTrack] = useState<QueuedTrack | null>(null);
+
+  // Queue ref and state for auto-advancement
+  const playlistRef = useRef<PlaylistQueueRef>(null);
+  const [queue, setQueue] = useState<QueuedTrack[]>([]);
+  const [continuousMode, setContinuousMode] = useState(false);
+  const isTransitioningRef = useRef(false);
+  const lastLoadedTrackIdRef = useRef<string | null>(null);
+
   const initAudio = async () => {
     if (ready) return;
     const ctx = new (window.AudioContext || (window as any).webkitAudioContext)();
@@ -702,12 +716,182 @@ export default function AIDJApp() {
     ready
   );
 
-  const loadFileToDeck = async (id: DeckId, file: File) => {
+  // Auto-advancement: when track nears end, load and transition to next
+  const autoAdvanceTimeoutRef = useRef<NodeJS.Timeout | null>(null);
+  const hasAutoStartedRef = useRef(false);
+
+  // Effect 1: Auto-start when continuous mode is enabled and we have tracks
+  useEffect(() => {
+    if (!continuousMode || !ready) {
+      hasAutoStartedRef.current = false;
+      return;
+    }
+
+    const currentA = deckAStateRef.current;
+    const currentB = deckBStateRef.current;
+
+    // If nothing is playing and we have tracks in queue, auto-start
+    if (!currentA.isPlaying && !currentB.isPlaying && !hasAutoStartedRef.current) {
+      const analyzedTracks = queue.filter(t => t.embedding);
+
+      if (analyzedTracks.length > 0) {
+        hasAutoStartedRef.current = true;
+        autoStartFirstTrack();
+      }
+    }
+  }, [continuousMode, ready, queue, deckA.isPlaying, deckB.isPlaying]);
+
+  // Auto-start first track from queue
+  const autoStartFirstTrack = async () => {
+    if (isTransitioningRef.current) return;
+
+    const analyzedTracks = queue.filter(t => t.embedding);
+    if (analyzedTracks.length === 0) {
+      setAiNote("Continuous mode: Add tracks to queue first (wait for 'Ready' badge).");
+      return;
+    }
+
+    isTransitioningRef.current = true;
+    const firstTrack = analyzedTracks[0];
+
+    setAiNote(`Continuous mode: Starting with "${firstTrack.name}"...`);
+
+    // Load to Deck A
+    await loadFileToDeck("A", firstTrack.file, firstTrack.embedding);
+    lastLoadedTrackIdRef.current = firstTrack.id;
+
+    // Remove from queue
+    if (playlistRef.current) {
+      playlistRef.current.removeTrack(firstTrack.id);
+    }
+
+    // Start playback
+    await new Promise(resolve => setTimeout(resolve, 300));
+    const ctx = await ensureContextRunning();
+    await startDeckAt("A", ctx.currentTime, 0);
+    setCrossfader(0);
+
+    setAiNote(`Now playing: "${firstTrack.name}". Next track will auto-queue.`);
+    isTransitioningRef.current = false;
+  };
+
+  // Effect 2: Monitor position and trigger auto-advance near end
+  useEffect(() => {
+    if (!continuousMode || !ready || isTransitioningRef.current) return;
+
+    const currentA = deckAStateRef.current;
+    const currentB = deckBStateRef.current;
+
+    // Find which deck is playing
+    let playingDeck: DeckId | null = null;
+    let playingState: DeckState | null = null;
+
+    if (currentA.isPlaying && currentA.track?.duration) {
+      playingDeck = "A";
+      playingState = currentA;
+    } else if (currentB.isPlaying && currentB.track?.duration) {
+      playingDeck = "B";
+      playingState = currentB;
+    }
+
+    if (!playingDeck || !playingState || !playingState.track?.duration) return;
+
+    // Trigger transition when 30 seconds from end (or 20% remaining for short tracks)
+    const duration = playingState.track.duration;
+    const position = playingState.positionSec;
+    const timeRemaining = duration - position;
+    const triggerPoint = Math.min(30, duration * 0.2);
+
+    // Check if we're in the trigger window (within 1 second of trigger point)
+    if (timeRemaining <= triggerPoint && timeRemaining > 2) {
+      // Clear any existing timeout
+      if (autoAdvanceTimeoutRef.current) {
+        clearTimeout(autoAdvanceTimeoutRef.current);
+      }
+
+      // Debounce to prevent multiple triggers
+      autoAdvanceTimeoutRef.current = setTimeout(() => {
+        triggerAutoAdvance(playingDeck!);
+      }, 1000);
+    }
+
+    return () => {
+      if (autoAdvanceTimeoutRef.current) {
+        clearTimeout(autoAdvanceTimeoutRef.current);
+      }
+    };
+  }, [continuousMode, ready, deckA.positionSec, deckB.positionSec, deckA.isPlaying, deckB.isPlaying]);
+
+  // Auto-advance function - load next track and transition
+  const triggerAutoAdvance = async (fromDeck: DeckId) => {
+    if (isTransitioningRef.current) return;
+
+    const availableTracks = queue.filter(t => t.embedding);
+
+    if (availableTracks.length === 0) {
+      setAiNote("Continuous mode: Queue empty. Add more tracks to continue.");
+      return;
+    }
+
+    isTransitioningRef.current = true;
+    const toDeck = fromDeck === "A" ? "B" : "A";
+
+    // Get the current playing track info for comparison
+    const currentDeckState = fromDeck === "A" ? deckAStateRef.current : deckBStateRef.current;
+    const currentEmbedding = fromDeck === "A" ? deckAEmbedding : deckBEmbedding;
+
+    // Find best next track from queue
+    const currentTrackForComparison: QueuedTrack = {
+      id: "current-playing",
+      file: currentDeckState.file || new File([], ""),
+      name: currentDeckState.track?.name || "",
+      bpm: currentDeckState.track?.bpm,
+      energy: currentDeckState.track?.rms,
+      embedding: currentEmbedding,
+    };
+
+    const scores = findBestNextTrack(currentTrackForComparison, availableTracks);
+    const nextTrack = scores.length > 0 ? scores[0].track : availableTracks[0];
+    const matchReason = scores.length > 0 ? scores[0].reason : "First available";
+
+    setAiNote(`Auto-queuing: "${nextTrack.name}" (${matchReason})`);
+
+    // Load the next track to the opposite deck
+    await loadFileToDeck(toDeck, nextTrack.file, nextTrack.embedding);
+    lastLoadedTrackIdRef.current = nextTrack.id;
+
+    // Remove from queue
+    if (playlistRef.current) {
+      playlistRef.current.removeTrack(nextTrack.id);
+    }
+
+    // Small delay to ensure track is loaded
+    await new Promise(resolve => setTimeout(resolve, 300));
+
+    // Trigger AI DJ transition
+    setAiNote(`Transitioning to: "${nextTrack.name}"...`);
+    await performAIDJ();
+
+    isTransitioningRef.current = false;
+    setAiNote(`Now playing: "${nextTrack.name}". ${queue.length - 1} tracks remaining.`);
+  };
+
+  const loadFileToDeck = async (id: DeckId, file: File, precomputedEmbedding?: Float32Array) => {
     await initAudio();
     const ctx = ctxRef.current!;
     const arr = await file.arrayBuffer();
     const buf = await ctx.decodeAudioData(arr.slice(0));
     const info = analyzeTrack(buf, file.name);
+
+    // Generate embedding if model is loaded and not precomputed
+    let embedding = precomputedEmbedding;
+    if (!embedding && isModelLoaded()) {
+      try {
+        embedding = await generateEmbedding(buf);
+      } catch (e) {
+        console.warn("Could not generate embedding:", e);
+      }
+    }
 
     if (id === "A") {
       // Stop existing
@@ -715,15 +899,28 @@ export default function AIDJApp() {
       offsetRefA.current = 0;
       startTimeRefA.current = ctx.currentTime;
       setDeckA((s) => ({ ...s, file, buffer: buf, track: info, isPlaying: false, positionSec: 0 }));
+      setDeckAEmbedding(embedding);
       setAiNote("Deck A loaded. Load Deck B or press Play.");
     } else {
       if (deckBRef.current) stopSource(deckBRef.current);
       offsetRefB.current = 0;
       startTimeRefB.current = ctx.currentTime;
       setDeckB((s) => ({ ...s, file, buffer: buf, track: info, isPlaying: false, positionSec: 0 }));
+      setDeckBEmbedding(embedding);
       setAiNote("Deck B loaded. Load Deck A or press Play.");
     }
   };
+
+  // Handle track selection from playlist queue
+  const handleQueueTrackSelect = useCallback(async (track: QueuedTrack, deckId: DeckId) => {
+    await loadFileToDeck(deckId, track.file, track.embedding);
+  }, []);
+
+  // Handle AI recommendation
+  const handleAiRecommendation = useCallback((track: QueuedTrack) => {
+    setAiRecommendedTrack(track);
+    setAiNote(`AI recommends: "${track.name}" - ${track.bpm ? track.bpm + " BPM" : "analyzing..."}`);
+  }, []);
 
   const ensureContextRunning = async () => {
     await initAudio();
@@ -740,18 +937,28 @@ export default function AIDJApp() {
     return ctx;
   };
 
+  // Use refs to always have current deck state (avoids stale closures)
+  const deckAStateRef = useRef(deckA);
+  const deckBStateRef = useRef(deckB);
+  deckAStateRef.current = deckA;
+  deckBStateRef.current = deckB;
+
   const startDeckAt = async (id: DeckId, when: number, offsetSec: number) => {
     const ctx = await ensureContextRunning();
 
     if (id === "A") {
       const nodes = deckARef.current;
-      if (!nodes || !deckA.buffer) return;
+      const currentDeckA = deckAStateRef.current;
+      if (!nodes || !currentDeckA.buffer) {
+        console.warn("startDeckAt A: No nodes or buffer");
+        return;
+      }
       stopSource(nodes);
-      offsetRefA.current = clamp(offsetSec, 0, deckA.buffer.duration);
-      const src = makeSource(ctx, nodes, deckA.buffer);
-      src.playbackRate.value = deckA.playbackRate;
+      offsetRefA.current = clamp(offsetSec, 0, currentDeckA.buffer.duration);
+      const src = makeSource(ctx, nodes, currentDeckA.buffer);
+      src.playbackRate.value = currentDeckA.playbackRate;
       nodes.source = src;
-      applyDeckParams(deckA, nodes);
+      applyDeckParams(currentDeckA, nodes);
       startTimeRefA.current = when;
       try {
         src.start(when, offsetRefA.current);
@@ -764,13 +971,17 @@ export default function AIDJApp() {
     }
 
     const nodes = deckBRef.current;
-    if (!nodes || !deckB.buffer) return;
+    const currentDeckB = deckBStateRef.current;
+    if (!nodes || !currentDeckB.buffer) {
+      console.warn("startDeckAt B: No nodes or buffer");
+      return;
+    }
     stopSource(nodes);
-    offsetRefB.current = clamp(offsetSec, 0, deckB.buffer.duration);
-    const src = makeSource(ctx, nodes, deckB.buffer);
-    src.playbackRate.value = deckB.playbackRate;
+    offsetRefB.current = clamp(offsetSec, 0, currentDeckB.buffer.duration);
+    const src = makeSource(ctx, nodes, currentDeckB.buffer);
+    src.playbackRate.value = currentDeckB.playbackRate;
     nodes.source = src;
-    applyDeckParams(deckB, nodes);
+    applyDeckParams(currentDeckB, nodes);
     startTimeRefB.current = when;
     try {
       src.start(when, offsetRefB.current);
@@ -953,8 +1164,14 @@ export default function AIDJApp() {
   const performAIDJ = async () => {
     const ctx = await ensureContextRunning();
 
-    const hasA = Boolean(deckA.buffer && deckA.track);
-    const hasB = Boolean(deckB.buffer && deckB.track);
+    // Use refs for current state to avoid stale closures
+    const currentA = deckAStateRef.current;
+    const currentB = deckBStateRef.current;
+
+    const hasA = Boolean(currentA.buffer && currentA.track);
+    const hasB = Boolean(currentB.buffer && currentB.track);
+
+    console.log("AI DJ: hasA=", hasA, "hasB=", hasB);
 
     if (!hasA && !hasB) {
       setAiNote("Load tracks into Deck A and Deck B first.");
@@ -990,9 +1207,9 @@ export default function AIDJApp() {
 
     // Ensure outgoing is playing (or start it now)
     if (outgoing === "A") {
-      if (!deckA.isPlaying) await startDeckAt("A", now, 0);
+      if (!currentA.isPlaying) await startDeckAt("A", now, 0);
     } else {
-      if (!deckB.isPlaying) await startDeckAt("B", now, 0);
+      if (!currentB.isPlaying) await startDeckAt("B", now, 0);
     }
 
     // Start incoming on the next beat, slightly filtered-in for a classic DJ feel.
@@ -1296,6 +1513,10 @@ export default function AIDJApp() {
               <Label className="text-white text-sm">Full auto</Label>
               <Switch checked={fullAuto} onCheckedChange={setFullAuto} className="data-[state=checked]:bg-red-600" />
             </div>
+            <div className="flex items-center gap-2 rounded-lg border border-green-700 bg-green-900/30 px-3 py-2">
+              <Label className="text-white text-sm">Continuous</Label>
+              <Switch checked={continuousMode} onCheckedChange={setContinuousMode} className="data-[state=checked]:bg-green-600" />
+            </div>
           </div>
         </div>
 
@@ -1382,24 +1603,68 @@ export default function AIDJApp() {
           </div>
         </div>
 
-        {/* Info Card */}
-        <Card className="bg-gray-900/50 border-gray-800 rounded-lg">
-          <CardHeader className="pb-2">
-            <CardTitle className="text-white text-base">How to Use</CardTitle>
-          </CardHeader>
-          <CardContent className="text-sm text-gray-400 space-y-2">
-            <ol className="list-decimal pl-5 space-y-1">
-              <li>Click <span className="text-white">Start Audio Engine</span> (required once by the browser).</li>
-              <li>Load tracks into both Deck A and Deck B using the file inputs.</li>
-              <li>Press <span className="text-white">AI DJ</span> for automatic mixing — no manual Play needed.</li>
-              <li>Use the crossfader and EQ controls for manual mixing.</li>
-            </ol>
-            <p className="mt-3 text-xs">
-              This AI DJ uses signal analysis (energy + BPM detection) for automatic transitions. 
-              Enable Auto-fade for smooth crossfades and Full auto for complete hands-free mixing.
-            </p>
-          </CardContent>
-        </Card>
+        {/* Playlist Queue Section */}
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 mb-6">
+          <PlaylistQueue
+            ref={playlistRef}
+            audioContext={ctxRef.current}
+            currentTrack={
+              crossfader < 0.5
+                ? deckA.track
+                  ? { name: deckA.track.name, bpm: deckA.track.bpm, energy: deckA.track.rms }
+                  : null
+                : deckB.track
+                ? { name: deckB.track.name, bpm: deckB.track.bpm, energy: deckB.track.rms }
+                : null
+            }
+            currentEmbedding={crossfader < 0.5 ? deckAEmbedding : deckBEmbedding}
+            onSelectTrack={handleQueueTrackSelect}
+            onAIRecommendation={handleAiRecommendation}
+            onQueueChange={setQueue}
+            autoMode={continuousMode}
+          />
+
+          {/* Info Card */}
+          <Card className="bg-gray-900/50 border-gray-800 rounded-lg">
+            <CardHeader className="pb-2">
+              <CardTitle className="text-white text-base">How to Use</CardTitle>
+            </CardHeader>
+            <CardContent className="text-sm text-gray-400 space-y-2">
+              <ol className="list-decimal pl-5 space-y-1">
+                <li>Click <span className="text-white">Start Audio Engine</span> (required once by the browser).</li>
+                <li>Add up to <span className="text-white">10 tracks</span> to the Playlist Queue.</li>
+                <li>Click <span className="text-white">Load AI</span> to enable intelligent song selection.</li>
+                <li>Load a track to Deck A and press <span className="text-white">Play</span>.</li>
+                <li>Enable <span className="text-green-400">Continuous</span> mode for auto-advancement.</li>
+                <li>The AI will automatically pick and transition to the next best track!</li>
+              </ol>
+              <div className="mt-4 p-3 bg-green-900/20 border border-green-700/50 rounded-lg">
+                <div className="text-green-400 font-semibold text-xs mb-1">Continuous Mode</div>
+                <p className="text-xs text-green-300/80">
+                  When enabled, the AI automatically:
+                </p>
+                <ul className="text-xs text-green-300/80 mt-2 space-y-1">
+                  <li>• Monitors the playing track's position</li>
+                  <li>• Picks the best next track ~30 seconds before end</li>
+                  <li>• Loads it to the opposite deck</li>
+                  <li>• Performs a smooth DJ transition</li>
+                  <li>• Removes played tracks from queue</li>
+                </ul>
+              </div>
+              <div className="mt-3 p-3 bg-purple-900/20 border border-purple-700/50 rounded-lg">
+                <div className="text-purple-400 font-semibold text-xs mb-1">AI Song Selection</div>
+                <p className="text-xs text-purple-300/80">
+                  Tracks are analyzed for:
+                </p>
+                <ul className="text-xs text-purple-300/80 mt-2 space-y-1">
+                  <li>• <strong>Musical similarity</strong> - Similar vibe and sound</li>
+                  <li>• <strong>BPM compatibility</strong> - Mixable tempos</li>
+                  <li>• <strong>Energy flow</strong> - Smooth energy transitions</li>
+                </ul>
+              </div>
+            </CardContent>
+          </Card>
+        </div>
       </div>
     </div>
   );
